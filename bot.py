@@ -817,7 +817,7 @@ def salon(chat_id):
                      reply_markup=keyboard([[SALON_INTRO], [PRICE], [WINDOWS], [BOOK], [TEAM], [CONTACT], [HOME]]))
 
 # Manually confirmed availability; never infer extra openings from an empty day.
-WINDOWS_UPDATED = "29.11.2026"
+WINDOWS_UPDATED = "01.12.2026"
 WINDOW_SERVICES = {
     "GRAY FUSION": {
         "2026-12-02": ["12:30"],
@@ -825,8 +825,8 @@ WINDOW_SERVICES = {
         "2026-12-08": ["12:30"]
     },
     "камуфляж / тонування": {
-        "2026-12-03": ["12:30"],
         "2026-12-04": ["15:00"],
+        "2026-12-05": ["17:30"],
         "2026-12-07": ["15:00"]
     },
     "жіноча стрижка": {
@@ -842,7 +842,7 @@ WINDOW_SERVICES = {
     "реконструкція 8D": {
         "2026-12-02": ["15:00"],
         "2026-12-04": ["15:00"],
-        "2026-12-05": ["10:00"]
+        "2026-12-06": ["17:30"]
     }
 }
 DARK_WINDOW_PAIRS = [
