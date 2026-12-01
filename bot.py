@@ -817,48 +817,39 @@ def salon(chat_id):
                      reply_markup=keyboard([[SALON_INTRO], [PRICE], [WINDOWS], [BOOK], [TEAM], [CONTACT], [HOME]]))
 
 # Manually confirmed availability; never infer extra openings from an empty day.
-def booking_db(key, value=None):
-    with DB_LOCK:
-        with (pg_connect() if USE_POSTGRES else sqlite_connect()) as conn:
-            conn.execute("CREATE TABLE IF NOT EXISTS booking_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-            p = "%s" if USE_POSTGRES else "?"
-            if value is not None:
-                conn.execute(f"INSERT INTO booking_settings (key,value) VALUES ({p},{p}) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key,value))
-            row = conn.execute(f"SELECT value FROM booking_settings WHERE key={p}", (key,)).fetchone()
-            return row["value"] if row else None
-
-def load_availability():
-    stored = booking_db("availability")
-    if stored:
-        return json.loads(stored)
-    with (BASE_DIR / "availability.json").open(encoding="utf-8") as f:
-        return json.load(f)
-
-@bot.message_handler(commands=["booking_bind"])
-def booking_bind(message):
-    if message.chat.type not in ("group", "supergroup") or not message.from_user or message.from_user.id != ADMIN_CHAT_ID:
-        return
-    booking_db("group", str(message.chat.id))
-    bot.reply_to(message, "Групу підключено. Надішліть актуальні вікна окремими блоками за послугами.")
-
-@bot.message_handler(func=lambda m: m.chat.type in ("group", "supergroup"), content_types=["text"])
-def booking_group(message):
-    if booking_db("group") != str(message.chat.id) or not message.from_user or message.from_user.is_bot:
-        return
-    member = bot.get_chat_member(message.chat.id, message.from_user.id)
-    if member.status not in ("creator", "administrator") and message.from_user.id != ADMIN_CHAT_ID:
-        return
-    from booking_sync import parse, merge
-    try:
-        today = now_dt().date()
-        sections = parse(message.text, today)
-        result = merge(load_availability(), sections, today)
-        booking_db("availability", json.dumps(result, ensure_ascii=False))
-        bot.reply_to(message, "Вікна оновлено: " + html.escape(", ".join(sections)))
-    except ValueError:
-        bot.reply_to(message, "Вікна не змінено: надішліть повний список для кожної послуги, дата та час окремим рядком.")
-
-
+WINDOWS_UPDATED = "29.11.2026"
+WINDOW_SERVICES = {
+    "GRAY FUSION": {
+        "2026-12-02": ["12:30"],
+        "2026-12-05": ["12:30"],
+        "2026-12-08": ["12:30"]
+    },
+    "камуфляж / тонування": {
+        "2026-12-03": ["12:30"],
+        "2026-12-04": ["15:00"],
+        "2026-12-07": ["15:00"]
+    },
+    "жіноча стрижка": {
+        "2026-12-02": ["10:00"],
+        "2026-12-05": ["12:30"],
+        "2026-12-08": ["15:00"]
+    },
+    "чоловіча стрижка": {
+        "2026-12-02": ["10:00"],
+        "2026-12-05": ["12:30"],
+        "2026-12-08": ["15:00"]
+    },
+    "реконструкція 8D": {
+        "2026-12-02": ["15:00"],
+        "2026-12-04": ["15:00"],
+        "2026-12-05": ["10:00"]
+    }
+}
+DARK_WINDOW_PAIRS = [
+    ["2026-12-02", "10:00", "2026-12-03", "10:00"],
+    ["2026-12-04", "10:00", "2026-12-05", "12:30"],
+    ["2026-12-09", "10:00", "2026-12-10", "10:00"]
+]
 
 def window_date_label(day):
     months = ("січня", "лютого", "березня", "квітня", "травня", "червня",
@@ -871,7 +862,6 @@ def available_windows(today=None):
     first = today
     last = today + timedelta(days=21)
     slots = {}
-    availability = load_availability()
 
     def eligible(day):
         return first <= day <= last
@@ -881,13 +871,13 @@ def available_windows(today=None):
         if service not in choices:
             choices.append(service)
 
-    for service, days in availability["WINDOW_SERVICES"].items():
+    for service, days in WINDOW_SERVICES.items():
         for day_text, hours in days.items():
             day = date.fromisoformat(day_text)
             if eligible(day):
                 for hour in hours:
                     add(day, hour, service)
-    for start_text, start_hour, end_text, end_hour in availability["DARK_WINDOW_PAIRS"]:
+    for start_text, start_hour, end_text, end_hour in DARK_WINDOW_PAIRS:
         start, end = date.fromisoformat(start_text), date.fromisoformat(end_text)
         if eligible(start) and eligible(end):
             add(start, start_hour, "вихід із темного / чорного (2 дні: "
@@ -917,7 +907,7 @@ def windows_view(service_index=None):
         text = ("<b>Найближчі вільні вікна</b>\n\nОберіть послугу, щоб переглянути дати.\n"
                 "Запис через адміністратора: час може бути зайнятий протягом дня, "
                 "тому адміністратор перевірить актуальність і підтвердить запис.\n\n"
-                "Оновлено: " + load_availability()["WINDOWS_UPDATED"])
+                "Оновлено: " + WINDOWS_UPDATED)
     else:
         name, key = WINDOW_FILTERS[service_index]
         text = "<b>" + html.escape(name) + "</b>\n"
@@ -1565,18 +1555,12 @@ def configure_bot_profile():
         log.exception("Could not update bot profile metadata")
 
 if __name__ == "__main__":
-    polling_lock = None
-    if USE_POSTGRES:
-        polling_lock = pg_connect()
-        polling_lock.autocommit = True
-        while not polling_lock.execute("SELECT pg_try_advisory_lock(3820261201) AS acquired").fetchone()["acquired"]:
-            time.sleep(3)
     configure_bot_profile()
     while True:
         try:
             bot.remove_webhook()
             log.info("Bot polling started")
-            bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=False)
+            bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=True)
         except Exception:
             log.exception("Polling failed; restarting in 5 seconds")
             time.sleep(5)
