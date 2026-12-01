@@ -817,9 +817,47 @@ def salon(chat_id):
                      reply_markup=keyboard([[SALON_INTRO], [PRICE], [WINDOWS], [BOOK], [TEAM], [CONTACT], [HOME]]))
 
 # Manually confirmed availability; never infer extra openings from an empty day.
+def booking_db(key, value=None):
+    with DB_LOCK:
+        with (pg_connect() if USE_POSTGRES else sqlite_connect()) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS booking_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            p = "%s" if USE_POSTGRES else "?"
+            if value is not None:
+                conn.execute(f"INSERT INTO booking_settings (key,value) VALUES ({p},{p}) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key,value))
+            row = conn.execute(f"SELECT value FROM booking_settings WHERE key={p}", (key,)).fetchone()
+            return row["value"] if row else None
+
 def load_availability():
+    stored = booking_db("availability")
+    if stored:
+        return json.loads(stored)
     with (BASE_DIR / "availability.json").open(encoding="utf-8") as f:
         return json.load(f)
+
+@bot.message_handler(commands=["booking_bind"])
+def booking_bind(message):
+    if message.chat.type not in ("group", "supergroup") or not message.from_user or message.from_user.id != ADMIN_CHAT_ID:
+        return
+    booking_db("group", str(message.chat.id))
+    bot.reply_to(message, "Групу підключено. Надішліть актуальні вікна окремими блоками за послугами.")
+
+@bot.message_handler(func=lambda m: m.chat.type in ("group", "supergroup"), content_types=["text"])
+def booking_group(message):
+    if booking_db("group") != str(message.chat.id) or not message.from_user or message.from_user.is_bot:
+        return
+    member = bot.get_chat_member(message.chat.id, message.from_user.id)
+    if member.status not in ("creator", "administrator") and message.from_user.id != ADMIN_CHAT_ID:
+        return
+    from booking_sync import parse, merge
+    try:
+        today = now_dt().date()
+        sections = parse(message.text, today)
+        result = merge(load_availability(), sections, today)
+        booking_db("availability", json.dumps(result, ensure_ascii=False))
+        bot.reply_to(message, "Вікна оновлено: " + html.escape(", ".join(sections)))
+    except ValueError:
+        bot.reply_to(message, "Вікна не змінено: надішліть повний список для кожної послуги, дата та час окремим рядком.")
+
 
 
 def window_date_label(day):
