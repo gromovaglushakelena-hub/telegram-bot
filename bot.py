@@ -1565,12 +1565,18 @@ def configure_bot_profile():
         log.exception("Could not update bot profile metadata")
 
 if __name__ == "__main__":
+    polling_lock = None
+    if USE_POSTGRES:
+        polling_lock = pg_connect()
+        polling_lock.autocommit = True
+        while not polling_lock.execute("SELECT pg_try_advisory_lock(3820261201) AS acquired").fetchone()["acquired"]:
+            time.sleep(3)
     configure_bot_profile()
     while True:
         try:
             bot.remove_webhook()
             log.info("Bot polling started")
-            bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=True)
+            bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=False)
         except Exception:
             log.exception("Polling failed; restarting in 5 seconds")
             time.sleep(5)
