@@ -817,39 +817,10 @@ def salon(chat_id):
                      reply_markup=keyboard([[SALON_INTRO], [PRICE], [WINDOWS], [BOOK], [TEAM], [CONTACT], [HOME]]))
 
 # Manually confirmed availability; never infer extra openings from an empty day.
-WINDOWS_UPDATED = "29.11.2026"
-WINDOW_SERVICES = {
-    "GRAY FUSION": {
-        "2026-12-02": ["12:30"],
-        "2026-12-05": ["12:30"],
-        "2026-12-08": ["12:30"]
-    },
-    "камуфляж / тонування": {
-        "2026-12-03": ["12:30"],
-        "2026-12-04": ["15:00"],
-        "2026-12-07": ["15:00"]
-    },
-    "жіноча стрижка": {
-        "2026-12-02": ["10:00"],
-        "2026-12-05": ["12:30"],
-        "2026-12-08": ["15:00"]
-    },
-    "чоловіча стрижка": {
-        "2026-12-02": ["10:00"],
-        "2026-12-05": ["12:30"],
-        "2026-12-08": ["15:00"]
-    },
-    "реконструкція 8D": {
-        "2026-12-02": ["15:00"],
-        "2026-12-04": ["15:00"],
-        "2026-12-05": ["10:00"]
-    }
-}
-DARK_WINDOW_PAIRS = [
-    ["2026-12-02", "10:00", "2026-12-03", "10:00"],
-    ["2026-12-04", "10:00", "2026-12-05", "12:30"],
-    ["2026-12-09", "10:00", "2026-12-10", "10:00"]
-]
+def load_availability():
+    with (BASE_DIR / "availability.json").open(encoding="utf-8") as f:
+        return json.load(f)
+
 
 def window_date_label(day):
     months = ("січня", "лютого", "березня", "квітня", "травня", "червня",
@@ -862,6 +833,7 @@ def available_windows(today=None):
     first = today
     last = today + timedelta(days=21)
     slots = {}
+    availability = load_availability()
 
     def eligible(day):
         return first <= day <= last
@@ -871,13 +843,13 @@ def available_windows(today=None):
         if service not in choices:
             choices.append(service)
 
-    for service, days in WINDOW_SERVICES.items():
+    for service, days in availability["WINDOW_SERVICES"].items():
         for day_text, hours in days.items():
             day = date.fromisoformat(day_text)
             if eligible(day):
                 for hour in hours:
                     add(day, hour, service)
-    for start_text, start_hour, end_text, end_hour in DARK_WINDOW_PAIRS:
+    for start_text, start_hour, end_text, end_hour in availability["DARK_WINDOW_PAIRS"]:
         start, end = date.fromisoformat(start_text), date.fromisoformat(end_text)
         if eligible(start) and eligible(end):
             add(start, start_hour, "вихід із темного / чорного (2 дні: "
@@ -907,7 +879,7 @@ def windows_view(service_index=None):
         text = ("<b>Найближчі вільні вікна</b>\n\nОберіть послугу, щоб переглянути дати.\n"
                 "Запис через адміністратора: час може бути зайнятий протягом дня, "
                 "тому адміністратор перевірить актуальність і підтвердить запис.\n\n"
-                "Оновлено: " + WINDOWS_UPDATED)
+                "Оновлено: " + load_availability()["WINDOWS_UPDATED"])
     else:
         name, key = WINDOW_FILTERS[service_index]
         text = "<b>" + html.escape(name) + "</b>\n"
