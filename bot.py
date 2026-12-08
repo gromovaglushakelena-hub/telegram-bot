@@ -988,7 +988,9 @@ def bind_windows_source(message):
     func=lambda message: message.chat.type in ("group", "supergroup")
 )
 def source_group_message(message):
-    _save_windows_message(message)
+    accepted = _save_windows_message(message)
+    log.info("Staff window group message received, message_id=%s, updated=%s",
+             message.message_id, accepted)
 
 
 @bot.edited_message_handler(
@@ -996,7 +998,9 @@ def source_group_message(message):
     func=lambda message: message.chat.type in ("group", "supergroup")
 )
 def source_group_message_edited(message):
-    _save_windows_message(message)
+    accepted = _save_windows_message(message)
+    log.info("Staff window group edit received, message_id=%s, updated=%s",
+             message.message_id, accepted)
 
 
 def window_date_label(day):
@@ -1723,7 +1727,9 @@ if __name__ == "__main__":
         try:
             bot.remove_webhook()
             log.info("Bot polling started")
-            bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=True)
+            # Never discard staff updates after a transient 409 conflict/restart.
+            # Stale time slots are filtered by the authenticated group handler.
+            bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=False)
         except Exception:
             log.exception("Polling failed; restarting in 5 seconds")
             time.sleep(5)
