@@ -816,40 +816,155 @@ def salon(chat_id):
     bot.send_message(chat_id, "Салон на Оболоні, Київ, Прирічна 27Е. Що вас цікавить?",
                      reply_markup=keyboard([[SALON_INTRO], [PRICE], [WINDOWS], [BOOK], [TEAM], [CONTACT], [HOME]]))
 
-# Manually confirmed availability; never infer extra openings from an empty day.
-WINDOWS_UPDATED = "01.12.2026"
-WINDOW_SERVICES = {
-    "GRAY FUSION": {
-        "2026-12-02": ["12:30"],
-        "2026-12-05": ["12:30"],
-        "2026-12-08": ["12:30"]
-    },
-    "камуфляж / тонування": {
-        "2026-12-04": ["15:00"],
-        "2026-12-05": ["17:30"],
-        "2026-12-07": ["15:00"]
-    },
-    "жіноча стрижка": {
-        "2026-12-02": ["10:00"],
-        "2026-12-05": ["12:30"],
-        "2026-12-08": ["15:00"]
-    },
-    "чоловіча стрижка": {
-        "2026-12-02": ["10:00"],
-        "2026-12-05": ["12:30"],
-        "2026-12-08": ["15:00"]
-    },
-    "реконструкція 8D": {
-        "2026-12-02": ["15:00"],
-        "2026-12-04": ["15:00"],
-        "2026-12-06": ["17:30"]
-    }
-}
-DARK_WINDOW_PAIRS = [
-    ["2026-12-02", "10:00", "2026-12-03", "10:00"],
-    ["2026-12-04", "10:00", "2026-12-05", "12:30"],
-    ["2026-12-09", "10:00", "2026-12-10", "10:00"]
-]
+# Staff-group messages are the source of truth for available times.
+# The group's admin authorizes access using /bindwindows in that group.
+# Never expose old hard-coded dates when the live source is missing.
+from window_sync import parse as parse_group_windows
+
+WINDOWS_SNAPSHOT_KEY = "gromova_windows_snapshot_v1"
+WINDOWS_SOURCE_KEY = "gromova_windows_source_chat_id"
+
+
+def _read_booking_setting(key):
+    with DB_LOCK:
+        if USE_POSTGRES:
+            with pg_connect() as conn:
+                row = conn.execute(
+                    "SELECT value FROM booking_settings WHERE key = %s", (key,)
+                ).fetchone()
+        else:
+            with sqlite_connect() as conn:
+                conn.execute("CREATE TABLE IF NOT EXISTS booking_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                row = conn.execute(
+                    "SELECT value FROM booking_settings WHERE key = ?", (key,)
+                ).fetchone()
+    return row["value"] if row else None
+
+
+def _write_booking_setting(key, value):
+    with DB_LOCK:
+        if USE_POSTGRES:
+            with pg_connect() as conn:
+                conn.execute("CREATE TABLE IF NOT EXISTS booking_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                conn.execute(
+                    "INSERT INTO booking_settings (key, value) VALUES (%s, %s) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (key, value),
+                )
+        else:
+            with sqlite_connect() as conn:
+                conn.execute("CREATE TABLE IF NOT EXISTS booking_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                conn.execute(
+                    "INSERT INTO booking_settings (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (key, value),
+                )
+
+
+def _windows_snapshot():
+    try:
+        raw = _read_booking_setting(WINDOWS_SNAPSHOT_KEY)
+        if not raw:
+            return None
+        data = json.loads(raw)
+        if data.get("schema") != "gromova.windows.snapshot.v1":
+            return None
+        if not isinstance(data.get("services"), dict):
+            return None
+        return data
+    except Exception:
+        log.exception("Could not read the current windows snapshot")
+        return None
+
+
+def _windows_updated_label(snapshot):
+    if not snapshot:
+        return "Очікується підтвердження адміністратора"
+    try:
+        return datetime.fromisoformat(snapshot["updated_at"]).astimezone(
+            ZoneInfo("Europe/Kyiv")
+        ).strftime("%d.%m.%Y %H:%M")
+    except (KeyError, TypeError, ValueError):
+        return "Дата останньої перевірки невідома"
+
+
+def _save_windows_message(message):
+    """Ignore every group other than the explicitly bound staff source."""
+    try:
+        allowed = _read_booking_setting(WINDOWS_SOURCE_KEY)
+        if allowed is None or str(message.chat.id) != allowed:
+            return False
+        parsed = parse_group_windows(message.text or "",
+            datetime.fromtimestamp(message.edit_date or message.date, ZoneInfo("Europe/Kyiv")))
+        if not parsed:
+            return False
+        service = parsed["service"]
+        timestamp = int(message.edit_date or message.date)
+        snapshot = _windows_snapshot() or {
+            "schema": "gromova.windows.snapshot.v1",
+            "services": {}, "pairs": [], "source_timestamps": {}, "source_message_ids": {}
+        }
+        times = snapshot.setdefault("source_timestamps", {})
+        previous = int(times.get(service, 0))
+        # Reordering or replaying old posts cannot restore stale slots.
+        if timestamp < previous:
+            return False
+        if parsed["service"] == "вихід із темного":
+            snapshot["pairs"] = parsed["pairs"]
+        else:
+            snapshot.setdefault("services", {})[service] = parsed["slots"]
+        times[service] = timestamp
+        snapshot.setdefault("source_message_ids", {})[service] = message.message_id
+        snapshot["source"] = "Telegram group: Свободные окна для телеграмм бота"
+        snapshot["updated_at"] = datetime.fromtimestamp(
+            timestamp, ZoneInfo("Europe/Kyiv")).isoformat()
+        _write_booking_setting(WINDOWS_SNAPSHOT_KEY,
+            json.dumps(snapshot, ensure_ascii=False))
+        log.info("Booking windows updated from authorized group: %s, %d slots/pairs",
+                 service, len(parsed["slots"] or parsed["pairs"]))
+        return True
+    except Exception:
+        log.exception("Rejected or failed booking-window group update")
+        return False
+
+
+@bot.message_handler(
+    content_types=["text"],
+    func=lambda message: (message.chat.type in ("group", "supergroup")
+                          and bool(message.text)
+                          and bool(message.text.strip())
+                          and message.text.strip().split()[0].split("@")[0] == "/bindwindows")
+)
+def bind_windows_source(message):
+    # Only the configured bot owner can grant a group authority over client windows.
+    if not message.from_user or message.from_user.id != ADMIN_CHAT_ID:
+        bot.reply_to(message, "Лише власник бота може підключити джерело вікон.")
+        return
+    try:
+        _write_booking_setting(WINDOWS_SOURCE_KEY, str(message.chat.id))
+        bot.reply_to(message,
+            "Групу підключено. Нові повідомлення з датами оновлюватимуть вікна. "
+            "Для автоматичного читання звичайних повідомлень додайте бота як адміністратора групи.")
+    except Exception:
+        log.exception("Could not bind booking group")
+        bot.reply_to(message, "Не вдалося підключити групу. Перевірте базу даних.")
+
+
+@bot.message_handler(
+    content_types=["text"],
+    func=lambda message: message.chat.type in ("group", "supergroup")
+)
+def source_group_message(message):
+    _save_windows_message(message)
+
+
+@bot.edited_message_handler(
+    content_types=["text"],
+    func=lambda message: message.chat.type in ("group", "supergroup")
+)
+def source_group_message_edited(message):
+    _save_windows_message(message)
+
 
 def window_date_label(day):
     months = ("січня", "лютого", "березня", "квітня", "травня", "червня",
@@ -859,30 +974,44 @@ def window_date_label(day):
 
 def available_windows(today=None):
     today = today or datetime.now(ZoneInfo("Europe/Kyiv")).date()
-    first = today
+    state = _windows_snapshot()
+    if state is None:
+        return []
     last = today + timedelta(days=21)
     slots = {}
 
-    def eligible(day):
-        return first <= day <= last
-
     def add(day, hour, service):
+        if not today <= day <= last:
+            return
+        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", hour):
+            return
         choices = slots.setdefault((day, hour), [])
         if service not in choices:
             choices.append(service)
 
-    for service, days in WINDOW_SERVICES.items():
-        for day_text, hours in days.items():
-            day = date.fromisoformat(day_text)
-            if eligible(day):
-                for hour in hours:
-                    add(day, hour, service)
-    for start_text, start_hour, end_text, end_hour in DARK_WINDOW_PAIRS:
-        start, end = date.fromisoformat(start_text), date.fromisoformat(end_text)
-        if eligible(start) and eligible(end):
-            add(start, start_hour, "вихід із темного / чорного (2 дні: "
-                + "1-й день — змивка: " + window_date_label(start) + " о " + start_hour
-                + "\n2-й день — фарбування: " + window_date_label(end) + " о " + end_hour + ")")
+    for service, entries in state.get("services", {}).items():
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, list) or len(entry) != 2:
+                continue
+            try:
+                add(date.fromisoformat(entry[0]), entry[1], service)
+            except (TypeError, ValueError):
+                continue
+    for entry in state.get("pairs", []):
+        if not isinstance(entry, list) or len(entry) != 4:
+            continue
+        try:
+            start, end = date.fromisoformat(entry[0]), date.fromisoformat(entry[2])
+        except (TypeError, ValueError):
+            continue
+        if not (today <= start <= last and today <= end <= last):
+            continue
+        add(start, entry[1],
+            "вихід із темного / чорного (2 дні: "
+            "1-й день — змивка: " + window_date_label(start) + " о " + entry[1] +
+            "\n2-й день — фарбування: " + window_date_label(end) + " о " + entry[3] + ")")
     return sorted(slots.items())
 
 
@@ -894,20 +1023,21 @@ WINDOW_FILTERS = [
     ("Реконструкція 8D by Gromova", "реконструкція 8D"),
     ("Жіноча стрижка", "жіноча стрижка"),
     ("Чоловіча стрижка", "чоловіча стрижка"),
-    ("Розгладжування MODIFIX Dr. Sorbie", None),
+    ("Розгладжування MODIFIX Dr. Sorbie", "розгладжування"),
     ("Інші послуги", None),
 ]
 
 
 def windows_view(service_index=None):
     markup = types.InlineKeyboardMarkup()
+    state = _windows_snapshot()
     if service_index is None:
         for index, (name, _) in enumerate(WINDOW_FILTERS):
             markup.add(types.InlineKeyboardButton(name, callback_data=f"windows:{index}"))
         text = ("<b>Найближчі вільні вікна</b>\n\nОберіть послугу, щоб переглянути дати.\n"
                 "Запис через адміністратора: час може бути зайнятий протягом дня, "
                 "тому адміністратор перевірить актуальність і підтвердить запис.\n\n"
-                "Оновлено: " + WINDOWS_UPDATED)
+                "Оновлено: " + _windows_updated_label(state))
     else:
         name, key = WINDOW_FILTERS[service_index]
         text = "<b>" + html.escape(name) + "</b>\n"
