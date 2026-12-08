@@ -936,18 +936,51 @@ def _save_windows_message(message):
                           and message.text.strip().split()[0].split("@")[0] == "/bindwindows")
 )
 def bind_windows_source(message):
-    # Only the configured bot owner can grant a group authority over client windows.
-    if not message.from_user or message.from_user.id != ADMIN_CHAT_ID:
-        bot.reply_to(message, "Лише власник бота може підключити джерело вікон.")
+    # ADMIN_CHAT_ID is a destination for notifications, not a reliable Telegram
+    # identity of the salon owner. Authorize an administrator of THIS group with
+    # a one-use, high-entropy secret stored only as SHA-256 in Neon.
+    import hashlib
+    import hmac
+
+    if not message.from_user:
+        bot.reply_to(message, "Надішліть команду від свого облікового запису без анонімного режиму.")
+        return
+    title = (getattr(message.chat, "title", "") or "").casefold().strip()
+    if "свободные окна для телеграмм бота" not in title:
+        bot.reply_to(message, "Ця команда працює лише в робочій групі вільних вікон салону.")
         return
     try:
+        member = bot.get_chat_member(message.chat.id, message.from_user.id)
+        if member.status not in ("creator", "administrator"):
+            bot.reply_to(message, "Прив'язати групу може її адміністратор. Перевірте свої права в групі.")
+            return
+        bound = _read_booking_setting(WINDOWS_SOURCE_KEY)
+        if bound == str(message.chat.id):
+            bot.reply_to(message, "Групу вже підключено до оновлення вільних вікон.")
+            return
+        if bound and bound != str(message.chat.id):
+            bot.reply_to(message, "Інше джерело вже підключено. Переприв'язка потребує окремого погодження.")
+            return
+        parts = (message.text or "").strip().split()
+        if len(parts) != 2:
+            bot.reply_to(message,
+                "Для безпечного підключення введіть /bindwindows та одноразовий код. "
+                "Код можна отримати у власника системи.")
+            return
+        expected = _read_booking_setting("gromova_windows_bind_token_sha256")
+        candidate = hashlib.sha256(parts[1].encode("utf-8")).hexdigest()
+        if not expected or len(expected) != 64 or not hmac.compare_digest(candidate, expected):
+            bot.reply_to(message, "Код підключення неправильний або вже використаний.")
+            return
         _write_booking_setting(WINDOWS_SOURCE_KEY, str(message.chat.id))
+        _write_booking_setting("gromova_windows_bind_token_sha256", "")
         bot.reply_to(message,
-            "Групу підключено. Нові повідомлення з датами оновлюватимуть вікна. "
-            "Для автоматичного читання звичайних повідомлень додайте бота як адміністратора групи.")
+            "✅ Групу підключено! Нові повідомлення з вільними вікнами оновлюватимуть "
+            "розклад у боті. Попередні повідомлення потрібно надіслати ще раз. "
+            "Для читання всіх повідомлень бот повинен бути адміністратором групи.")
     except Exception:
-        log.exception("Could not bind booking group")
-        bot.reply_to(message, "Не вдалося підключити групу. Перевірте базу даних.")
+        log.exception("Could not bind authorized staff booking group")
+        bot.reply_to(message, "Не вдалося завершити підключення. Перевірте права бота та базу даних.")
 
 
 @bot.message_handler(
