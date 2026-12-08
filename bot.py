@@ -816,155 +816,40 @@ def salon(chat_id):
     bot.send_message(chat_id, "Салон на Оболоні, Київ, Прирічна 27Е. Що вас цікавить?",
                      reply_markup=keyboard([[SALON_INTRO], [PRICE], [WINDOWS], [BOOK], [TEAM], [CONTACT], [HOME]]))
 
-# Staff-group messages are the source of truth for available times.
-# The group's admin authorizes access using /bindwindows in that group.
-# Never expose old hard-coded dates when the live source is missing.
-from window_sync import parse as parse_group_windows
-
-WINDOWS_SNAPSHOT_KEY = "gromova_windows_snapshot_v1"
-WINDOWS_SOURCE_KEY = "gromova_windows_source_chat_id"
-
-
-def _read_booking_setting(key):
-    with DB_LOCK:
-        if USE_POSTGRES:
-            with pg_connect() as conn:
-                row = conn.execute(
-                    "SELECT value FROM booking_settings WHERE key = %s", (key,)
-                ).fetchone()
-        else:
-            with sqlite_connect() as conn:
-                conn.execute("CREATE TABLE IF NOT EXISTS booking_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-                row = conn.execute(
-                    "SELECT value FROM booking_settings WHERE key = ?", (key,)
-                ).fetchone()
-    return row["value"] if row else None
-
-
-def _write_booking_setting(key, value):
-    with DB_LOCK:
-        if USE_POSTGRES:
-            with pg_connect() as conn:
-                conn.execute("CREATE TABLE IF NOT EXISTS booking_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-                conn.execute(
-                    "INSERT INTO booking_settings (key, value) VALUES (%s, %s) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (key, value),
-                )
-        else:
-            with sqlite_connect() as conn:
-                conn.execute("CREATE TABLE IF NOT EXISTS booking_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-                conn.execute(
-                    "INSERT INTO booking_settings (key, value) VALUES (?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (key, value),
-                )
-
-
-def _windows_snapshot():
-    try:
-        raw = _read_booking_setting(WINDOWS_SNAPSHOT_KEY)
-        if not raw:
-            return None
-        data = json.loads(raw)
-        if data.get("schema") != "gromova.windows.snapshot.v1":
-            return None
-        if not isinstance(data.get("services"), dict):
-            return None
-        return data
-    except Exception:
-        log.exception("Could not read the current windows snapshot")
-        return None
-
-
-def _windows_updated_label(snapshot):
-    if not snapshot:
-        return "Очікується підтвердження адміністратора"
-    try:
-        return datetime.fromisoformat(snapshot["updated_at"]).astimezone(
-            ZoneInfo("Europe/Kyiv")
-        ).strftime("%d.%m.%Y %H:%M")
-    except (KeyError, TypeError, ValueError):
-        return "Дата останньої перевірки невідома"
-
-
-def _save_windows_message(message):
-    """Ignore every group other than the explicitly bound staff source."""
-    try:
-        allowed = _read_booking_setting(WINDOWS_SOURCE_KEY)
-        if allowed is None or str(message.chat.id) != allowed:
-            return False
-        parsed = parse_group_windows(message.text or "",
-            datetime.fromtimestamp(message.edit_date or message.date, ZoneInfo("Europe/Kyiv")))
-        if not parsed:
-            return False
-        service = parsed["service"]
-        timestamp = int(message.edit_date or message.date)
-        snapshot = _windows_snapshot() or {
-            "schema": "gromova.windows.snapshot.v1",
-            "services": {}, "pairs": [], "source_timestamps": {}, "source_message_ids": {}
-        }
-        times = snapshot.setdefault("source_timestamps", {})
-        previous = int(times.get(service, 0))
-        # Reordering or replaying old posts cannot restore stale slots.
-        if timestamp < previous:
-            return False
-        if parsed["service"] == "вихід із темного":
-            snapshot["pairs"] = parsed["pairs"]
-        else:
-            snapshot.setdefault("services", {})[service] = parsed["slots"]
-        times[service] = timestamp
-        snapshot.setdefault("source_message_ids", {})[service] = message.message_id
-        snapshot["source"] = "Telegram group: Свободные окна для телеграмм бота"
-        snapshot["updated_at"] = datetime.fromtimestamp(
-            timestamp, ZoneInfo("Europe/Kyiv")).isoformat()
-        _write_booking_setting(WINDOWS_SNAPSHOT_KEY,
-            json.dumps(snapshot, ensure_ascii=False))
-        log.info("Booking windows updated from authorized group: %s, %d slots/pairs",
-                 service, len(parsed["slots"] or parsed["pairs"]))
-        return True
-    except Exception:
-        log.exception("Rejected or failed booking-window group update")
-        return False
-
-
-@bot.message_handler(
-    content_types=["text"],
-    func=lambda message: (message.chat.type in ("group", "supergroup")
-                          and bool(message.text)
-                          and bool(message.text.strip())
-                          and message.text.strip().split()[0].split("@")[0] == "/bindwindows")
-)
-def bind_windows_source(message):
-    # Only the configured bot owner can grant a group authority over client windows.
-    if not message.from_user or message.from_user.id != ADMIN_CHAT_ID:
-        bot.reply_to(message, "Лише власник бота може підключити джерело вікон.")
-        return
-    try:
-        _write_booking_setting(WINDOWS_SOURCE_KEY, str(message.chat.id))
-        bot.reply_to(message,
-            "Групу підключено. Нові повідомлення з датами оновлюватимуть вікна. "
-            "Для автоматичного читання звичайних повідомлень додайте бота як адміністратора групи.")
-    except Exception:
-        log.exception("Could not bind booking group")
-        bot.reply_to(message, "Не вдалося підключити групу. Перевірте базу даних.")
-
-
-@bot.message_handler(
-    content_types=["text"],
-    func=lambda message: message.chat.type in ("group", "supergroup")
-)
-def source_group_message(message):
-    _save_windows_message(message)
-
-
-@bot.edited_message_handler(
-    content_types=["text"],
-    func=lambda message: message.chat.type in ("group", "supergroup")
-)
-def source_group_message_edited(message):
-    _save_windows_message(message)
-
+# Manually confirmed availability; never infer extra openings from an empty day.
+WINDOWS_UPDATED = "01.12.2026"
+WINDOW_SERVICES = {
+    "GRAY FUSION": {
+        "2026-12-02": ["12:30"],
+        "2026-12-05": ["12:30"],
+        "2026-12-08": ["12:30"]
+    },
+    "камуфляж / тонування": {
+        "2026-12-04": ["15:00"],
+        "2026-12-05": ["17:30"],
+        "2026-12-07": ["15:00"]
+    },
+    "жіноча стрижка": {
+        "2026-12-02": ["10:00"],
+        "2026-12-05": ["12:30"],
+        "2026-12-08": ["15:00"]
+    },
+    "чоловіча стрижка": {
+        "2026-12-02": ["10:00"],
+        "2026-12-05": ["12:30"],
+        "2026-12-08": ["15:00"]
+    },
+    "реконструкція 8D": {
+        "2026-12-02": ["15:00"],
+        "2026-12-04": ["15:00"],
+        "2026-12-06": ["17:30"]
+    }
+}
+DARK_WINDOW_PAIRS = [
+    ["2026-12-02", "10:00", "2026-12-03", "10:00"],
+    ["2026-12-04", "10:00", "2026-12-05", "12:30"],
+    ["2026-12-09", "10:00", "2026-12-10", "10:00"]
+]
 
 def window_date_label(day):
     months = ("січня", "лютого", "березня", "квітня", "травня", "червня",
@@ -974,27 +859,708 @@ def window_date_label(day):
 
 def available_windows(today=None):
     today = today or datetime.now(ZoneInfo("Europe/Kyiv")).date()
-    state = _windows_snapshot()
-    if state is None:
-        return []
+    first = today
     last = today + timedelta(days=21)
     slots = {}
 
+    def eligible(day):
+        return first <= day <= last
+
     def add(day, hour, service):
-        if not today <= day <= last:
-            return
-        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", hour):
-            return
         choices = slots.setdefault((day, hour), [])
         if service not in choices:
             choices.append(service)
 
-    for service, entries in state.get("services", {}).items():
-        if not isinstance(entries, list):
-            continue
-        for entry in entries:
-            if not isinstance(entry, list) or len(entry) != 2:
-                continue
+    for service, days in WINDOW_SERVICES.items():
+        for day_text, hours in days.items():
+            day = date.fromisoformat(day_text)
+            if eligible(day):
+                for hour in hours:
+                    add(day, hour, service)
+    for start_text, start_hour, end_text, end_hour in DARK_WINDOW_PAIRS:
+        start, end = date.fromisoformat(start_text), date.fromisoformat(end_text)
+        if eligible(start) and eligible(end):
+            add(start, start_hour, "вихід із темного / чорного (2 дні: "
+                + "1-й день — змивка: " + window_date_label(start) + " о " + start_hour
+                + "\n2-й день — фарбування: " + window_date_label(end) + " о " + end_hour + ")")
+    return sorted(slots.items())
+
+
+WINDOW_FILTERS = [
+    ("GRAY FUSION", "GRAY FUSION"),
+    ("Вихід із темного / чорного", "dark"),
+    ("Камуфляж сивини", "камуфляж / тонування"),
+    ("Тонування волосся", "камуфляж / тонування"),
+    ("Реконструкція 8D by Gromova", "реконструкція 8D"),
+    ("Жіноча стрижка", "жіноча стрижка"),
+    ("Чоловіча стрижка", "чоловіча стрижка"),
+    ("Розгладжування MODIFIX Dr. Sorbie", None),
+    ("Інші послуги", None),
+]
+
+
+def windows_view(service_index=None):
+    markup = types.InlineKeyboardMarkup()
+    if service_index is None:
+        for index, (name, _) in enumerate(WINDOW_FILTERS):
+            markup.add(types.InlineKeyboardButton(name, callback_data=f"windows:{index}"))
+        text = ("<b>Найближчі вільні вікна</b>\n\nОберіть послугу, щоб переглянути дати.\n"
+                "Запис через адміністратора: час може бути зайнятий протягом дня, "
+                "тому адміністратор перевірить актуальність і підтвердить запис.\n\n"
+                "Оновлено: " + WINDOWS_UPDATED)
+    else:
+        name, key = WINDOW_FILTERS[service_index]
+        text = "<b>" + html.escape(name) + "</b>\n"
+        slots = available_windows()
+        matching = [(day, hour, choices) for (day, hour), choices in slots
+                    if (key == "dark" and any(c.startswith("вихід із темного") for c in choices))
+                    or (key is not None and key in choices)]
+        weekdays = ("Понеділок", "Вівторок", "Середа", "Четвер", "П’ятниця", "Субота", "Неділя")
+        if key == "dark" and matching:
+            text += "\nПотрібні обидва дні обраної пари:\n"
+            for day, hour, choices in matching:
+                pair = next(c for c in choices if c.startswith("вихід із темного"))
+                details = pair.split("(2 дні: ", 1)[1].rstrip(")")
+                text += "\n📅 <b>" + html.escape(details) + "</b>\n"
+        else:
+            current = None
+            for day, hour, choices in matching:
+                if day != current:
+                    text += "\n📅 <b>" + weekdays[day.weekday()] + ", " + window_date_label(day) + "</b>\n"
+                    current = day
+                text += "🕒 <b>" + hour + "</b>\n"
+        if matching:
+            text += "\nДля запису надішліть адміністратору обрану дату, час і назву послуги. "
+            text += "Актуальність вікна та запис підтверджує адміністратор."
+        else:
+            text += ("\nНайближчі дати для цієї послуги уточніть в адміністратора. "
+                     "Напишіть, коли вам зручно прийти.")
+        markup.add(types.InlineKeyboardButton("⬅️ Інша послуга", callback_data="windows:list"))
+    markup.add(types.InlineKeyboardButton("Запис через адміністратора", url=ADMIN_LINK))
+    return text, markup
+
+
+def show_windows(chat_id):
+    section[chat_id] = "windows"
+    bot.send_message(chat_id, "Оберіть послугу нижче.",
+                     reply_markup=keyboard([[CONTACT], [BACK, HOME]]))
+    text, markup = windows_view()
+    bot.send_message(chat_id, text, reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("windows:")))
+def windows_callback(call):
+    if not call.message or call.message.chat.type != "private":
+        bot.answer_callback_query(call.id)
+        return
+    track_callback(call, event="windows", client=True)
+    value = call.data.partition(":")[2]
+    if value != "list" and (not value.isdigit() or not 0 <= int(value) < len(WINDOW_FILTERS)):
+        bot.answer_callback_query(call.id, "Відкрийте розділ вільних вікон ще раз.")
+        return
+    bot.answer_callback_query(call.id)
+    chat_id = call.message.chat.id
+    flows.pop(chat_id, None)
+    section[chat_id] = "windows"
+    text, markup = windows_view(None if value == "list" else int(value))
+    try:
+        bot.edit_message_text(text, chat_id, call.message.message_id, reply_markup=markup)
+    except telebot.apihelper.ApiTelegramException as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
+
+# Photos supplied and approved by the salon owner. Keep originals unaltered except size.
+# Order: director, administrators, masters.
+TEAM_MEMBERS = [
+    ("Олена Громова", "Керівник", "images/team/01_olena_gromova.jpg"),
+    ("Вікторія П'ятницька", "Адміністратор", "images/team/02_viktoriia_piatnytska.jpg"),
+    ("Марина Мартиненко", "Адміністратор", "images/team/03_maryna_martynenko.jpg"),
+    ("Крістіна Сталоверова", "Майстер", "images/team/04_krystina_staloverova.jpg"),
+    ("Крістіна Кожевнікова", "Майстер", "images/team/05_krystina_kozhevnikova.jpg"),
+    ("Альона Мясникова", "Майстер", "images/team/06_alona_miasnykova.jpg"),
+    ("Альона Міхайлішина", "Майстер", "images/team/07_alona_mikhailishyna.jpg"),
+    ("Оля Молочко", "Майстер", "images/team/08_olia_molochko.jpg"),
+    ("Оля Алексєєва", "Майстер", "images/team/09_olia_alekseeva.jpg"),
+    ("Марина Тріщук", "Майстер", "images/team/10_maryna_trishchuk.jpg"),
+]
+
+
+def show_team(chat_id):
+    """Show the existing labelled photos in the owner's requested order."""
+    flows.pop(chat_id, None)
+    section[chat_id] = "team"
+    bot.send_message(chat_id, "Наша команда Space of Beauty by Gromova:",
+                     reply_markup=keyboard([[BACK, HOME]]))
+    last_group = None
+    for index, (name, role, path) in enumerate(TEAM_MEMBERS):
+        group = "Керівник" if index == 0 else ("Адміністратори" if index < 3 else "Майстри")
+        if group != last_group:
+            bot.send_message(chat_id, f"<b>{group}</b>")
+            last_group = group
+        actions = types.InlineKeyboardMarkup()
+        if role == "Майстер":
+            actions.add(types.InlineKeyboardButton(
+                "Записатися до майстра", callback_data=f"team:book:{index}"))
+        else:
+            actions.add(types.InlineKeyboardButton(
+                "Зв'язатися з адміністратором", url=ADMIN_LINK))
+        with (BASE_DIR / path).open("rb") as photo:
+            bot.send_photo(chat_id, photo,
+                           caption=f"<b>{html.escape(name)}</b> · {role}",
+                           reply_markup=actions)
+
+
+
+@bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("team:book:")))
+def book_team_member(call):
+    if not call.message or call.message.chat.type != "private":
+        bot.answer_callback_query(call.id)
+        return
+    try:
+        index = int(call.data.rsplit(":", 1)[1])
+        name, role, _ = TEAM_MEMBERS[index]
+        if role != "Майстер":
+            raise ValueError("Not a master")
+    except (ValueError, IndexError):
+        bot.answer_callback_query(call.id, "Відкрийте розділ «Наша команда» ще раз.")
+        return
+    bot.answer_callback_query(call.id)
+    chat_id = call.message.chat.id
+    flows[chat_id] = {"kind": "booking", "step": 0, "data": {}, "master": name}
+    section[chat_id] = "team_booking"
+    bot.send_message(chat_id, f"Ви обрали майстра <b>{html.escape(name)}</b>.\n\nНа яку послугу хочете записатися?", reply_markup=keyboard([[CANCEL, HOME]]))
+
+
+def prices(chat_id):
+    section[chat_id] = "price"
+    bot.send_message(chat_id, "Оберіть послугу. Ціни орієнтовні, точну вартість уточнюємо після консультації.",
+                     reply_markup=keyboard([[name] for name in SERVICES] + [[BOOK], [BACK, HOME]]))
+
+def shop(chat_id):
+    section[chat_id] = "shop"
+    bot.send_message(chat_id, "Оберіть розділ магазину:",
+                     reply_markup=keyboard([[HOME_CARE], [COLOR_BOX], [PRO_CARE], [CART], [BACK, HOME]]))
+
+def catalog(chat_id, category=HOME_CARE):
+    section[chat_id] = "catalog"
+    introduction = f"{category}. Оберіть товар."
+    if category == PRO_CARE:
+        introduction += " Професійна система EG by Gromova. Ціну й об’єм засобів без зазначеної вартості уточнить адміністратор до оплати."
+    bot.send_message(chat_id, introduction,
+        reply_markup=keyboard([[name] for name in CATEGORIES[category]] + [[CART], [BACK, HOME]]))
+
+def product(chat_id, name):
+    selection[chat_id] = name
+    section[chat_id] = "product"
+    price = PRODUCTS[name]
+    cost = f"{price} грн" if price is not None else "ціну та наявність уточнить адміністратор"
+    details = PRODUCT_DETAILS.get(name)
+    markup = keyboard([["Додати в кошик"], [BACK, CART, HOME]])
+    if details:
+        volume = f"\nОб’єм: {details['volume_ml']} мл" if details.get("volume_ml") else ""
+        caption = f"<b>{html.escape(details['title'])}</b>\n{html.escape(name)}{volume}\n{cost}"
+        try:
+            with (BASE_DIR / details["photo"]).open("rb") as photo:
+                bot.send_photo(chat_id, photo, caption=caption, reply_markup=markup)
+        except Exception:
+            log.exception("Product photo could not be sent: %s", details["photo"])
+            bot.send_message(chat_id, caption, reply_markup=markup)
+        for chunk in description_chunks(details["description"]):
+            bot.send_message(chat_id, html.escape(chunk), reply_markup=markup)
+        return
+    description = ("Для прикореневої зони й довжини є окремі набори. "
+                   "Color Box підтримує результат між візитами, не замінює контроль у салоні."
+                   if name.startswith("Color Box") else
+                   "Спосіб застосування й відповідність вашому волоссю уточнить адміністратор.")
+    bot.send_message(chat_id, f"<b>{html.escape(name)}</b>\n{cost}.\n{description}",
+                     reply_markup=keyboard([["Додати в кошик"], [BACK, CART, HOME]]))
+
+def description_chunks(text):
+    """Split full descriptions at paragraphs; keep each Telegram message safe."""
+    while text:
+        end = min(len(text), 3000)
+        # Telegram measures text in UTF-16 units; preserve whole code points.
+        while len(text[:end].encode("utf-16-le")) // 2 > 3500:
+            end -= 1
+        if end < len(text):
+            boundary = text.rfind("\n\n", 0, end)
+            if boundary <= 0:
+                boundary = text.rfind(" ", 0, end)
+            if boundary > 0:
+                end = boundary
+        yield text[:end]
+        text = text[end:].lstrip()
+
+def cart_text(chat_id):
+    counts = Counter(carts.get(chat_id, []))
+    if not counts:
+        return "Кошик порожній."
+    lines = []
+    known = 0
+    unknown = False
+    for name, count in counts.items():
+        price = PRODUCTS.get(name)
+        if price is None:
+            unknown = True
+            info = "ціну уточнить адміністратор"
+        else:
+            known += price * count
+            info = f"{price * count} грн"
+        lines.append(f"• {html.escape(name)} × {count} — {info}")
+    summary = (f"Відомі позиції: {known} грн. Підсумок підтвердить адміністратор."
+               if unknown else f"Разом: {known} грн.")
+    return "Ваш кошик:\n" + "\n".join(lines) + "\n\n" + summary
+
+def cart(chat_id):
+    section[chat_id] = "cart"
+    bot.send_message(chat_id, cart_text(chat_id),
+                     reply_markup=keyboard([[CHECKOUT], [REMOVE, CLEAR], [BACK, HOME]]))
+
+def contact(chat_id):
+    bot.send_message(chat_id, "Адміністратор: " + ADMIN_LINK + "\n"
+                     "Для консультації або запису можна залишити заявку в боті.",
+                     reply_markup=keyboard([[BOOK], [HOME]]))
+
+def begin_flow(chat_id, kind):
+    if kind == "order" and not carts.get(chat_id):
+        cart(chat_id)
+        return
+    flows[chat_id] = {"kind": kind, "step": 0, "data": {}}
+    fields = ORDER_FIELDS if kind == "order" else BOOK_FIELDS
+    intro = ("Замовлення через Нову пошту. Оплата 100% на ФОП після підтвердження "
+             "наявності, остаточної суми й реквізитів адміністратором. "
+             "Не надсилайте дані банківської картки в бот."
+             if kind == "order" else "Залиште заявку, адміністратор зв'яжеться з вами.")
+    bot.send_message(chat_id, intro + "\n\n" + fields[0][1],
+                     reply_markup=keyboard([[CANCEL, HOME]]))
+
+def valid_phone(text):
+    number = re.sub(r"[\s()\-]", "", text)
+    return number if re.fullmatch(r"\+380\d{9}", number) else None
+
+def send_admin(text):
+    try:
+        bot.send_message(ADMIN_CHAT_ID, text, disable_web_page_preview=True)
+        return True
+    except Exception:
+        log.exception("Cannot send request to admin")
+        return False
+
+def complete(chat_id, message, flow):
+    data = flow["data"]
+    username = message.from_user.username if message.from_user else None
+    identity = f"@{html.escape(username)}" if username else f"chat_id: <code>{chat_id}</code>"
+    if flow["kind"] == "booking":
+        text = ("<b>Нова заявка на консультацію / запис</b>\n"
+                f"Клієнт: {html.escape(data['name'])}\nТелефон: {html.escape(data['phone'])}\n"
+                f"Послуга: {html.escape(data['service'])}\nКоли: {html.escape(data['when'])}\n"
+                f"Telegram: {identity}")
+        if flow.get("master"):
+            text += f"\nОбраний майстер: {html.escape(flow['master'])}"
+    else:
+        text = ("<b>Нове замовлення EG by Gromova</b>\n"
+                f"{cart_text(chat_id)}\n\n"
+                f"Отримувач: {html.escape(data['first_name'])} {html.escape(data['last_name'])}\n"
+                f"Телефон: {html.escape(data['phone'])}\nМісто: {html.escape(data['city'])}\n"
+                f"Нова пошта: {html.escape(data['delivery'])} № {html.escape(data['number'])}\n"
+                "Оплата: 100% на ФОП після підтвердження адміністратором.\n"
+                f"Telegram: {identity}")
+    if send_admin(text):
+        if flow["kind"] == "order":
+            carts[chat_id] = []
+            response = ("Замовлення передано адміністратору. Вам підтвердять наявність, "
+                        "остаточну суму та надішлють реквізити ФОП для 100% оплати.")
+        else:
+            response = "Заявку передано адміністратору. Вам напишуть для узгодження запису."
+        flows.pop(chat_id, None)
+        bot.send_message(chat_id, response, reply_markup=keyboard([[HOME, CONTACT]]))
+    else:
+        # Keep the cart and form for a retry rather than losing the request.
+        bot.send_message(chat_id, "Не вдалося передати заявку. Спробуйте ще раз "
+                         "або напишіть адміністратору: " + ADMIN_LINK,
+                         reply_markup=keyboard([["Повторити надсилання", CANCEL], [HOME]]))
+
+def collect(chat_id, message, text):
+    flow = flows[chat_id]
+    fields = ORDER_FIELDS if flow["kind"] == "order" else (TEAM_BOOK_FIELDS if flow.get("master") else BOOK_FIELDS)
+    if flow["step"] >= len(fields):
+        bot.send_message(chat_id, "Натисніть «Повторити надсилання» або «Скасувати».")
+        return
+    key, _ = fields[flow["step"]]
+    if len(text) > 300 or not text.strip():
+        bot.send_message(chat_id, "Напишіть коротку відповідь (до 300 символів).")
+        return
+    if key == "phone":
+        phone = valid_phone(text)
+        if not phone:
+            bot.send_message(chat_id, "Перевірте номер: +380XXXXXXXXX")
+            return
+        text = phone
+    if key == "delivery" and text.strip().casefold() not in (
+            "відділення", "поштомат", "отделение", "почтомат"):
+        bot.send_message(chat_id, "Напишіть «Відділення» або «Поштомат».")
+        return
+    if key == "number" and not re.fullmatch(r"\d{1,5}", text.strip()):
+        bot.send_message(chat_id, "Вкажіть номер відділення або поштомату цифрами.")
+        return
+    flow["data"][key] = text.strip()
+    flow["step"] += 1
+    if flow["step"] == len(fields):
+        complete(chat_id, message, flow)
+    else:
+        bot.send_message(chat_id, fields[flow["step"]][1])
+
+TRAINING_TEXT = '<b>АВТОРСЬКА СИСТЕМА GRAY FUSION BY GROMOVA</b>\nДводенний практичний курс підвищення кваліфікації для колористів.\n\nGRAY FUSION — система роботи з клієнтами із сивиною. Вона дозволяє візуально поєднати природну сивину з пофарбованим волоссям, уникнути різкої межі відростання та вибудувати подальший супровід клієнта.\n\n<b>ДЕНЬ 1 — ТЕОРІЯ</b>\n\n<b>1. Що таке GRAY FUSION</b>\nПринцип злиття сивини, природне відростання, відмінності від мелірування, AirTouch і балаяжу. Кому підходить система, обмеження та визначення кінцевої мети.\n\n<b>2. Діагностика клієнта із сивиною</b>\nВідсоток, тип і розташування сивини, осередкова сивина, натуральна й косметична база, історія фарбувань, якість, щільність і пористість волосся. Оцінка реалістичного результату.\n\n<b>3. Побудова малюнка GRAY FUSION</b>\nЧитання природного малюнка сивини та відтворення його у фарбуванні. Фронтальна зона, проділ, скроні, осередкова сивина. Набір, щільність і розташування пасом без смуг і плям.\n\n<b>4. Перехід зі складних вихідних баз</b>\nБагаторічне фарбування коренів, темна косметична база, старий AirTouch або мелірування, надлишок блонду, плями, смуги, затемнення та різні рівні глибини тону. Поетапний перехід зі збереженням якості волосся.\n\n<b>5. Освітлення</b>\nВибір продукту й окисника, робота з натуральною та косметичною базою, поділ голови, послідовність і контроль освітлення, зупинка реакції. Робота з тонким, щільним, пористим і раніше освітленим волоссям. Типові помилки та пошкодження.\n\n<b>6. Нейтралізація та вирівнювання кольору</b>\nКоли і як нейтралізувати небажаний фон освітлення, вирівнювати неоднорідне полотно й працювати з різними зонами на одній голові.\n\n<b>7. Тонування</b>\nРобочі формули та логіка їх складання. Як поєднати сивину із загальною масою волосся, не перекриваючи її щільним кольором.\n\n<b>8. Камуфляж сивини</b>\nВідмінність від щільного фарбування, показання та обмеження. Камуфляж у системі GRAY FUSION і на наступних візитах.\n\n<b>9. Якість волосся та відновлення</b>\nЗміни волосся під час освітлення, оцінка його ресурсу, збереження якості під час складних переходів. Авторська система відновлення by Gromova.\n\n<b>10. Супровід клієнта після GRAY FUSION</b>\nПлан подальших візитів: камуфляж, тонування, корекції та домашній догляд. Як підтримувати результат без щомісячного зафарбовування коренів.\n\n<b>11. Консультація та робота з клієнтом</b>\nРеалістичні очікування, пояснення стратегії та довгострокова співпраця із салоном.\n\n<b>ДЕНЬ 2 — ПРАКТИКА</b>\n\nПовне практичне відпрацювання: діагностика → стратегія → схема → набір пасом → робота по зонах → освітлення → нейтралізація → вирівнювання → тонування → камуфляж за необхідності → реконструкція → фінальний результат.\n\nМи навчаємо не просто повторювати схему, а самостійно приймати рішення для конкретного клієнта.\n\n<b>КОМУ ПІДХОДИТЬ НАВЧАННЯ?</b>\n\nДосвідченим практикуючим колористам, які знають основи колористики та колірне коло, впевнено виконують мелірування, мають досвід AirTouch, балаяжу й контурингу, розуміють освітлення, нейтралізацію та тонування.\n\n<b>Це не базовий курс.</b> Ми не навчаємо колористики з нуля.\n\nПісля навчання ви зможете не просто виконувати GRAY FUSION, а розуміти, що робити з конкретним клієнтом сьогодні та як вести його далі.\n\nЩоб дізнатися вартість, найближчі дати та записатися, натисніть кнопку нижче.'
+
+def show_training(chat_id):
+    section[chat_id] = "training"
+    # Telegram messages have a 4096-character limit; split on paragraph boundaries.
+    paragraphs = TRAINING_TEXT.split("\n\n")
+    chunks, current = [], ""
+    for paragraph in paragraphs:
+        candidate = current + ("\n\n" if current else "") + paragraph
+        if len(candidate) > 3500:
+            if current:
+                chunks.append(current)
+            current = paragraph
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    for chunk in chunks[:-1]:
+        bot.send_message(chat_id, chunk)
+    actions = types.InlineKeyboardMarkup()
+    actions.add(types.InlineKeyboardButton("Дізнатися вартість та записатися", url=ADMIN_LINK))
+    bot.send_message(chat_id, chunks[-1], reply_markup=actions)
+    bot.send_message(chat_id, "Повернутися до меню:", reply_markup=keyboard([[BACK, HOME]]))
+
+@bot.message_handler(commands=["start"])
+def start(message):
+    if message.chat.type != "private":
+        return
+    if message.text.split()[1:] == ["terms"]:
+        bot.send_message(message.chat.id, ENTRY_TERMS_TEXT)
+        return
+    reply = message.reply_to_message
+    if reply and reply.from_user and reply.from_user.id == bot.user.id:
+        old_notice = reply.text == "\u2063" or (reply.text or "").startswith(
+            "Бажаєте увійти до бота?\n\nНатискаючи «Так, увійти»"
+        )
+        keyboard = reply.reply_markup.keyboard if reply.reply_markup else []
+        if old_notice or any(button.callback_data in ("enter:yes", "enter:v1")
+                             for row in keyboard for button in row):
+            remove_entry_buttons(message.chat.id, reply.message_id)
+    flows.pop(message.chat.id, None)
+    send_entry_prompt(message.chat.id)
+
+
+@bot.message_handler(commands=["help"])
+def help_menu(message):
+    if message.chat.type != "private":
+        return
+    flows.pop(message.chat.id, None)
+    if has_consent(message.chat.id):
+        menu(message.chat.id)
+    else:
+        send_entry_prompt(message.chat.id)
+
+@bot.message_handler(commands=["privacy"])
+def privacy_info(message):
+    if message.chat.type != "private":
+        return
+    bot.send_message(message.chat.id, PRIVACY_TEXT, disable_web_page_preview=True)
+
+
+@bot.message_handler(commands=["id"])
+def show_id(message):
+    if message.chat.type != "private":
+        return
+    track_message(message)
+    bot.send_message(message.chat.id, f"chat_id: <code>{message.chat.id}</code>")
+
+
+@bot.message_handler(commands=["stats"])
+def admin_stats(message):
+    if message.chat.type != "private" or message.chat.id != ADMIN_CHAT_ID:
+        return
+    track_message(message)
+    bot.send_message(message.chat.id, stats_text())
+
+
+@bot.message_handler(commands=["broadcast"])
+def admin_broadcast(message):
+    if message.chat.type != "private" or message.chat.id != ADMIN_CHAT_ID:
+        return
+    parts = message.text.split(maxsplit=2)
+    if len(parts) < 3 or parts[1].lower() not in ("all", "clients", "masters", "both"):
+        bot.send_message(
+            message.chat.id,
+            "Формат:\n"
+            "<code>/broadcast clients Текст</code> — клієнтам\n"
+            "<code>/broadcast masters Текст</code> — майстрам\n"
+            "<code>/broadcast both Текст</code> — тим, хто в обох групах\n"
+            "<code>/broadcast all Текст</code> — усім",
+        )
+        return
+    segment = parts[1].lower()
+    body = parts[2].strip()
+    if not body or len(body) > 3500:
+        bot.send_message(message.chat.id, "Текст розсилки має бути від 1 до 3500 символів.")
+        return
+    count = len(recipient_rows(segment))
+    pending_broadcasts[message.chat.id] = {"segment": segment, "body": body}
+    labels = {
+        "all": "усім",
+        "clients": "клієнтам",
+        "masters": "майстрам",
+        "both": "клієнтам + майстрам",
+    }
+    bot.send_message(
+        message.chat.id,
+        "<b>Попередній перегляд розсилки</b>\n"
+        f"Кому: {labels[segment]}\n"
+        f"Отримувачів зараз: <b>{count}</b>\n\n"
+        + html.escape(body)
+        + "\n\nДля запуску: /confirm_broadcast\nСкасувати: /cancel_broadcast",
+    )
+
+
+@bot.message_handler(content_types=["photo"])
+def admin_photo_broadcast(message):
+    if message.chat.type != "private" or message.chat.id != ADMIN_CHAT_ID:
+        return
+    caption = (message.caption or "").strip()
+    parts = caption.split(maxsplit=2)
+    if len(parts) < 3 or parts[0] != "/broadcast_photo" or parts[1].lower() not in ("all", "clients", "masters", "both"):
+        return
+    segment, body = parts[1].lower(), parts[2].strip()
+    if not body or len(body) > 3500:
+        bot.send_message(message.chat.id, "Текст має бути від 1 до 3500 символів.")
+        return
+    photo_file_id = message.photo[-1].file_id
+    pending_broadcasts[message.chat.id] = {
+        "segment": segment, "body": body, "photo_file_id": photo_file_id
+    }
+    count = len(recipient_rows(segment))
+    bot.send_photo(message.chat.id, photo_file_id)
+    bot.send_message(
+        message.chat.id,
+        "<b>Попередній перегляд розсилки з фото</b>\n"
+        f"Отримувачів: <b>{count}</b>\n\n"
+        + html.escape(body)
+        + "\n\nЗапустити: /confirm_broadcast\nСкасувати: /cancel_broadcast",
+    )
+
+
+@bot.message_handler(commands=["broadcast_photo"])
+def admin_photo_broadcast_reply(message):
+    if message.chat.type != "private" or message.chat.id != ADMIN_CHAT_ID:
+        return
+    parts = message.text.split(maxsplit=2)
+    reply = message.reply_to_message
+    if (len(parts) < 3 or parts[1].lower() not in ("all", "clients", "masters", "both")
+            or not reply or not reply.photo):
+        bot.send_message(message.chat.id, "Відповідайте на фото командою /broadcast_photo all Текст")
+        return
+    segment, body = parts[1].lower(), parts[2].strip()
+    if not body or len(body) > 3500:
+        bot.send_message(message.chat.id, "Текст має бути від 1 до 3500 символів.")
+        return
+    photo_file_id = reply.photo[-1].file_id
+    pending_broadcasts[message.chat.id] = {
+        "segment": segment, "body": body, "photo_file_id": photo_file_id
+    }
+    count = len(recipient_rows(segment))
+    bot.send_photo(message.chat.id, photo_file_id)
+    bot.send_message(message.chat.id,
+        "<b>Попередній перегляд розсилки з фото</b>\n"
+        f"Отримувачів: <b>{count}</b>\n\n" + html.escape(body)
+        + "\n\nЗапустити: /confirm_broadcast\nСкасувати: /cancel_broadcast")
+
+
+@bot.message_handler(commands=["confirm_broadcast"])
+def confirm_broadcast(message):
+    if message.chat.type != "private" or message.chat.id != ADMIN_CHAT_ID:
+        return
+    pending = pending_broadcasts.pop(message.chat.id, None)
+    if not pending:
+        bot.send_message(message.chat.id, "Немає підготовленої розсилки.")
+        return
+    count = len(recipient_rows(pending["segment"]))
+    bot.send_message(message.chat.id, f"Запускаю розсилку для {count} отримувачів.")
+    threading.Thread(
+        target=broadcast_worker,
+        args=(message.chat.id, pending["segment"], pending["body"], pending.get("photo_file_id")),
+        daemon=True,
+    ).start()
+
+
+@bot.message_handler(commands=["cancel_broadcast"])
+def cancel_broadcast(message):
+    if message.chat.type != "private" or message.chat.id != ADMIN_CHAT_ID:
+        return
+    pending_broadcasts.pop(message.chat.id, None)
+    bot.send_message(message.chat.id, "Розсилку скасовано.")
+
+
+@bot.message_handler(commands=["unsubscribe"])
+def unsubscribe(message):
+    if message.chat.type != "private":
+        return
+    track_message(message)
+    set_opt_out(message.chat.id, True)
+    bot.send_message(message.chat.id, "Готово. Розсилки від бота більше не надходитимуть.")
+
+
+@bot.message_handler(commands=["subscribe"])
+def subscribe(message):
+    if message.chat.type != "private":
+        return
+    track_message(message)
+    set_opt_out(message.chat.id, False)
+    bot.send_message(message.chat.id, "Розсилки знову увімкнено.")
+
+
+@bot.message_handler(content_types=["text"])
+def dispatch(message):
+    if message.chat.type != "private":
+        return
+    chat_id = message.chat.id
+    text = message.text.strip()
+    if chat_id != ADMIN_CHAT_ID and not has_consent(chat_id):
+        send_entry_prompt(chat_id)
+        return
+    track_message(message)
+    if text in (HOME, CANCEL):
+        flows.pop(chat_id, None)
+        menu(chat_id)
+        return
+    if text == BACK:
+        flows.pop(chat_id, None)
+        current = section.get(chat_id)
+        if current == "product":
+            catalog(chat_id, product_category.get(selection.get(chat_id), HOME_CARE))
+        elif current == "catalog":
+            shop(chat_id)
+        elif current in ("price", "haircut", "windows", "team", "salon_intro", "training"):
+            salon(chat_id)
+        else:
+            menu(chat_id)
+        return
+    if text == "Повторити надсилання" and chat_id in flows:
+        flow = flows[chat_id]
+        fields = ORDER_FIELDS if flow["kind"] == "order" else (TEAM_BOOK_FIELDS if flow.get("master") else BOOK_FIELDS)
+        if flow["step"] == len(fields):
+            complete(chat_id, message, flow)
+        else:
+            bot.send_message(chat_id, fields[flow["step"]][1])
+        return
+    if chat_id in flows:
+        collect(chat_id, message, text)
+        return
+    if text == SALON:
+        register_user(chat_id, message.from_user, event="salon", client=True)
+        salon(chat_id)
+    elif text == TRAINING:
+        register_user(chat_id, message.from_user, event="training", master=True)
+        show_training(chat_id)
+    elif text == GRAY_CHANNEL:
+        register_user(chat_id, message.from_user, event="gray_channel", client=True)
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton("Перейти до каналу про сивину", url=GRAY_CHANNEL_URL))
+        bot.send_message(chat_id, "Маєте запитання про сивину або техніку GRAY FUSION? У нашому каналі розповідаємо про сивину, догляд та показуємо приклади робіт.", reply_markup=markup)
+    elif text == SALON_INTRO:
+        show_salon_intro(chat_id)
+    elif text == MAP_MENU:
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton("📍 Відкрити маршрут у Google Maps", url=SALON_MAP_URL))
+        bot.send_message(chat_id, "Чекаємо на вас: Київ, Оболонь, вул. Прирічна, 27Е. Натисніть кнопку, щоб прокласти маршрут.", reply_markup=markup)
+    elif text == TEAM:
+        show_team(chat_id)
+    elif text == WINDOWS:
+        register_user(chat_id, message.from_user, event="windows", client=True)
+        show_windows(chat_id)
+    elif text == PRICE:
+        register_user(chat_id, message.from_user, event="price", client=True)
+        prices(chat_id)
+    elif text in SERVICES:
+        if text == "Реконструкція 8D by Gromova":
+            section[chat_id] = "price"
             try:
-                add(date.fromisoformat(entry[0]), entry[1], service)
-            except (TypeError, ValueError):
+                with (BASE_DIR / "images/salon/reconstruction-8d.jpg").open("rb") as photo:
+                    bot.send_photo(chat_id, photo, caption="Реконструкція 8D by Gromova",
+                                   reply_markup=keyboard([[BOOK], [BACK, HOME]]))
+            except Exception:
+                log.exception("Could not send reconstruction photo")
+        if text == HAIRCUT:
+            section[chat_id] = "haircut"
+        bot.send_message(chat_id, html.escape(SERVICES[text]),
+                         reply_markup=keyboard([[BOOK], [BACK, HOME]]))
+        if text == "GRAY FUSION — робота із сивиною":
+            markup = types.InlineKeyboardMarkup()
+            markup.add(types.InlineKeyboardButton("Більше про сивину в нашому каналі", url=GRAY_CHANNEL_URL))
+            bot.send_message(chat_id, "Відповіді на запитання про сивину та приклади робіт:", reply_markup=markup)
+    elif text == BOOK:
+        register_user(chat_id, message.from_user, event="booking", client=True)
+        begin_flow(chat_id, "booking")
+    elif text == SHOP:
+        register_user(chat_id, message.from_user, event="shop", client=True)
+        shop(chat_id)
+    elif text in CATEGORIES:
+        if text == PRO_CARE:
+            register_user(chat_id, message.from_user, event="pro_care", master=True)
+        else:
+            register_user(chat_id, message.from_user, event="shop", client=True)
+        catalog(chat_id, text)
+    elif text in PRODUCTS:
+        product(chat_id, text)
+    elif text == "Додати в кошик" and selection.get(chat_id):
+        carts.setdefault(chat_id, []).append(selection[chat_id])
+        bot.send_message(chat_id, "Додано. " + cart_text(chat_id),
+                         reply_markup=keyboard([[CART], [BACK, HOME]]))
+    elif text == CART:
+        register_user(chat_id, message.from_user, event="cart", client=True)
+        cart(chat_id)
+    elif text == REMOVE:
+        items = carts.get(chat_id, [])
+        if items:
+            items.pop()
+            bot.send_message(chat_id, "Останню позицію прибрано.")
+        cart(chat_id)
+    elif text == CLEAR:
+        carts[chat_id] = []
+        cart(chat_id)
+    elif text == CHECKOUT:
+        begin_flow(chat_id, "order")
+    elif text == CONTACT:
+        register_user(chat_id, message.from_user, event="contact", client=True)
+        contact(chat_id)
+    else:
+        bot.send_message(chat_id, "Оберіть кнопку в меню або напишіть адміністратору.",
+                         reply_markup=keyboard([[HOME, CONTACT]]))
+
+def configure_bot_profile():
+    """Update the public Telegram profile for the salon bot."""
+    try:
+        bot.set_my_name(BOT_DISPLAY_NAME)
+        bot.set_my_name(BOT_DISPLAY_NAME, language_code="uk")
+        bot.set_my_description(BOT_DESCRIPTION)
+        bot.set_my_description(BOT_DESCRIPTION, language_code="uk")
+        bot.set_my_short_description(BOT_DESCRIPTION)
+        bot.set_my_short_description(BOT_DESCRIPTION, language_code="uk")
+        log.info("Bot profile metadata updated")
+    except Exception:
+        log.exception("Could not update bot profile metadata")
+
+if __name__ == "__main__":
+    configure_bot_profile()
+    while True:
+        try:
+            bot.remove_webhook()
+            log.info("Bot polling started")
+            bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=True)
+        except Exception:
+            log.exception("Polling failed; restarting in 5 seconds")
+            time.sleep(5)
