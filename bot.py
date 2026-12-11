@@ -892,11 +892,14 @@ def _save_windows_message(message):
     """Ignore every group other than the explicitly bound staff source."""
     try:
         allowed = _read_booking_setting(WINDOWS_SOURCE_KEY)
-        if allowed is None or str(message.chat.id) != allowed:
+        if allowed is None or str(message.chat.id) != allowed.strip():
+            log.warning("Window source mismatch: configured=%s received=%s message_id=%s",
+                        allowed, message.chat.id, message.message_id)
             return False
         parsed = parse_group_windows(message.text or "",
             datetime.fromtimestamp(message.edit_date or message.date, ZoneInfo("Europe/Kyiv")))
         if not parsed:
+            log.info("Window source message not parsed: message_id=%s", message.message_id)
             return False
         service = parsed["service"]
         timestamp = int(message.edit_date or message.date)
@@ -907,7 +910,8 @@ def _save_windows_message(message):
         times = snapshot.setdefault("source_timestamps", {})
         previous = int(times.get(service, 0))
         # Reordering or replaying old posts cannot restore stale slots.
-        if timestamp < previous:
+        if timestamp < previous or (timestamp == previous and
+                message.message_id < int(snapshot.get("source_message_ids", {}).get(service, 0))):
             return False
         if parsed["service"] == "вихід із темного":
             snapshot["pairs"] = parsed["pairs"]
@@ -916,6 +920,7 @@ def _save_windows_message(message):
         times[service] = timestamp
         snapshot.setdefault("source_message_ids", {})[service] = message.message_id
         snapshot["source"] = "Telegram group: Свободные окна для телеграмм бота"
+        snapshot["group_binding_status"] = "active"
         snapshot["updated_at"] = datetime.fromtimestamp(
             timestamp, ZoneInfo("Europe/Kyiv")).isoformat()
         _write_booking_setting(WINDOWS_SNAPSHOT_KEY,
